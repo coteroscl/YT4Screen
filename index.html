@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YouTube 4-Screen Player</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #111; color: #eee; font-family: system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 8px 12px; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  header .hint { color: #999; font-size: 13px; }
+  button { background: #222; color: #eee; border: 1px solid #444; border-radius: 6px;
+           padding: 5px 10px; cursor: pointer; font-size: 13px; }
+  button:hover { background: #333; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 0 6px 6px;
+          height: calc(100vh - 44px); }
+  .quad { display: flex; flex-direction: column; background: #000; border: 2px solid #333;
+          border-radius: 8px; overflow: hidden; min-height: 0; }
+  .quad.audio { border-color: #e8b400; }
+  .bar { display: flex; gap: 6px; align-items: center; padding: 6px; background: #1a1a1a; }
+  .bar select { max-width: 38%; background:#0d0d0d; color:#eee; border:1px solid #444; border-radius:6px; padding:5px; font-size:13px; }
+  .bar input { flex: 1; min-width: 0; background: #0d0d0d; color: #eee;
+               border: 1px solid #444; border-radius: 6px; padding: 5px 8px; font-size: 13px; }
+  .bar .audio-btn[aria-pressed="true"] { background: #e8b400; color: #111; border-color: #e8b400; }
+  .screen { flex: 1; min-height: 0; position: relative; }
+  .screen iframe, .screen > div { width: 100%; height: 100%; border: 0; }
+  .empty { display: flex; align-items: center; justify-content: center; height: 100%;
+           color: #777; font-size: 14px; text-align: center; padding: 16px; }
+  .msg { color: #e8b400; font-size: 12px; padding: 0 6px 6px; background: #1a1a1a; display: none; }
+  #file-warning { display: none; margin: 0 6px 6px; padding: 10px 12px; background: #3a2f00;
+                  border: 1px solid #e8b400; border-radius: 8px; font-size: 14px; }
+  #file-warning code { background: #111; padding: 2px 6px; border-radius: 4px; }
+  @media (max-width: 700px) { .grid { grid-template-columns: 1fr; height: auto; }
+                              .screen { aspect-ratio: 16 / 9; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>YouTube 4-Screen</h1>
+  <span class="hint">Paste a YouTube URL in each quadrant. All start muted — 🔊 gives that screen the only audio.</span>
+  <button id="mute-all" type="button">Mute all</button>
+  <label class="hint">Playlist <input id="m3u-file" type="file" accept=".m3u,.m3u8,text/plain"></label>
+</header>
+<div id="file-warning">
+  ⚠️ Opened as a local file (<code>file://</code>) — YouTube embeds refuse that
+  (Error 153 on every quadrant). Serve this folder instead: in a terminal here run
+  <code>python -m http.server 8765</code>, then open
+  <code>http://localhost:8765/index.html</code>.
+</div>
+<main class="grid" id="grid"></main>
+
+<script>
+"use strict";
+const STORE_KEY = "youtube-4screen.channels.v2";
+const OLD_STORE_KEY = "youtube-4screen.channels.v1";
+const players = [null, null, null, null];   // YT.Player per quadrant
+const videoIds = [null, null, null, null];
+const channelNames = [null, null, null, null];  // playlist name per quadrant, if any
+let audioQuad = -1;                          // quadrant with audio, -1 = all muted
+let apiReady = false;
+
+// Default playlist (same content as channels.m3u). Load your own .m3u to replace it.
+const DEFAULT_M3U = `#EXTM3U
+#EXTINF:-1 group-title="News",Sky News
+https://www.youtube.com/watch?v=gcZrNJfKX2g
+#EXTINF:-1 group-title="News",Associated Press
+https://www.youtube.com/watch?v=z3KvSexD1iU
+#EXTINF:-1 group-title="News",LiveNOW from FOX
+https://www.youtube.com/watch?v=L3yA1U1bEuY
+#EXTINF:-1 group-title="News",ABC News
+https://www.youtube.com/watch?v=KQhNZQ_Uag8
+#EXTINF:-1 group-title="News",Reuters (events only)
+https://www.youtube.com/watch?v=CChsouWNcSA`;
+let playlist = [];   // [{name, url}]
+
+// YouTube live embeds need a channel ID, not an @handle.
+// Known handles resolve here; unknown handles show a message (paste the live video URL instead).
+const CHANNEL_IDS = {
+  "@skynews": "UCoMdktPbSTixAyNGwb-UYkQ",
+  "@associatedpress": "UC52X5wxOL_s5yw0dQk7NtgA",
+  "@livenowfromfox": "UCJg9wBPyKMNA5sRDnvzmkdg",
+  "@livenowfox": "UCJg9wBPyKMNA5sRDnvzmkdg",
+  "@abcnews": "UCBi2mrWuNuyYy4gbM6fU18Q",
+};
+
+function parseM3u(text) {
+  const out = []; let name = null;
+  for (const line of text.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    if (t.startsWith("#EXTINF")) { name = t.split(",").slice(1).join(",").trim() || null; }
+    else if (!t.startsWith("#")) { out.push({ name: name || t, url: t }); name = null; }
+  }
+  return out;
+}
+
+// A playlist entry is either a video/live URL or a channel @handle[/live].
+function entryTarget(url) {
+  const id = parseYouTubeId(url);
+  if (id) return { videoId: id };
+  try {
+    const parts = new URL(url).pathname.split("/").filter(Boolean);
+    const handle = (parts[0] || "").toLowerCase();
+    if (handle.startsWith("@") && CHANNEL_IDS[handle])
+      return { channelId: CHANNEL_IDS[handle] };
+    if (parts[0] === "channel" && /^UC[\w-]{22}$/.test(parts[1] || ""))
+      return { channelId: parts[1] };
+  } catch {}
+  return null;
+}
+
+// Accept watch / youtu.be / live / embed / shorts URLs, or a raw 11-char ID.
+function parseYouTubeId(input) {
+  if (!input) return null;
+  const s = input.trim();
+  if (/^[A-Za-z0-9_-]{11}$/.test(s)) return s;
+  let url;
+  try { url = new URL(s); } catch { return null; }
+  const host = url.hostname.replace(/^(www\.|m\.)/, "");
+  if (host === "youtu.be") {
+    const id = url.pathname.split("/")[1];
+    return /^[A-Za-z0-9_-]{11}$/.test(id || "") ? id : null;
+  }
+  if (host !== "youtube.com" && host !== "youtube-nocookie.com") return null;
+  const v = url.searchParams.get("v");
+  if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
+  const parts = url.pathname.split("/").filter(Boolean);
+  if (["live", "embed", "shorts", "v"].includes(parts[0]) &&
+      /^[A-Za-z0-9_-]{11}$/.test(parts[1] || "")) return parts[1];
+  return null;
+}
+
+function save() {
+  localStorage.setItem(STORE_KEY, JSON.stringify({ ids: videoIds, names: channelNames }));
+}
+function load() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORE_KEY) || "null");
+    const ids = saved && Array.isArray(saved.ids) ? saved.ids
+      : JSON.parse(localStorage.getItem(OLD_STORE_KEY) || "[]");  // migrate v1
+    const names = saved && Array.isArray(saved.names) ? saved.names : [];
+    for (let i = 0; i < 4; i++) {
+      if (/^[A-Za-z0-9_-]{11}$/.test(ids[i] || "") || /^channel:UC[\w-]{22}$/.test(ids[i] || ""))
+        videoIds[i] = ids[i];
+      if (typeof names[i] === "string" && names[i]) channelNames[i] = names[i];
+    }
+  } catch { /* start empty */ }
+}
+
+function setMessage(i, text) {
+  const el = document.querySelector(`#msg-${i}`);
+  el.textContent = text || "";
+  el.style.display = text ? "block" : "none";
+}
+
+// Exactly one quadrant may have audio; -1 mutes all.
+function setAudio(i) {
+  audioQuad = i;
+  players.forEach((p, j) => {
+    if (!p || typeof p.mute !== "function") return;
+    if (j === i) { p.unMute(); p.setVolume(100); } else { p.mute(); }
+  });
+  document.querySelectorAll(".quad").forEach((q, j) => {
+    q.classList.toggle("audio", j === i);
+    q.querySelector(".audio-btn").setAttribute("aria-pressed", String(j === i));
+    q.querySelector(".audio-btn").textContent = j === i ? "🔊 Audio" : "🔇 Audio";
+  });
+}
+
+function createPlayer(i) {
+  const mount = document.querySelector(`#screen-${i}`);
+  mount.innerHTML = "";
+  const holder = document.createElement("div");
+  holder.id = `player-${i}`;
+  mount.appendChild(holder);
+  const target = videoIds[i] && videoIds[i].startsWith("channel:")
+    ? { channelId: videoIds[i].slice(8) } : { videoId: videoIds[i] };
+  if (target.channelId) {
+    const iframe = document.createElement("iframe");
+    iframe.src = "https://www.youtube.com/embed/live_stream?channel=" + target.channelId +
+                 "&autoplay=1&mute=1&playsinline=1&rel=0&enablejsapi=1";
+    iframe.allow = "autoplay; encrypted-media; picture-in-picture";
+    iframe.allowFullscreen = true;
+    mount.replaceChildren(iframe);
+    players[i] = new YT.Player(iframe, { events: {
+      onReady: (e) => { if (audioQuad === i) e.target.unMute(); else e.target.mute(); },
+      onError: () => setMessage(i, "Live stream unavailable — channel may not be live, or blocks embedding."),
+    }});
+    return;
+  }
+  players[i] = new YT.Player(holder.id, {
+    videoId: target.videoId,
+    playerVars: { autoplay: 1, mute: 1, playsinline: 1, rel: 0 },
+    events: {
+      onReady: (e) => {
+        if (audioQuad === i) { e.target.unMute(); } else { e.target.mute(); }
+        e.target.playVideo();
+      },
+      onError: (e) => {
+        // 101/150: owner disabled embedding. 100: removed/private/ended live.
+        const why = (e.data === 101 || e.data === 150)
+          ? "This channel does not allow playback outside YouTube (embedding disabled). Try another stream."
+          : e.data === 100
+            ? "Video not found — a live stream may have ended and restarted with a new URL."
+            : `Player error ${e.data}.`;
+        setMessage(i, why);
+      },
+    },
+  });
+}
+
+function setChannel(i, raw, name) {
+  const target = entryTarget(raw);
+  if (!target) { setMessage(i, "Not a YouTube video/live URL, or unknown channel handle — paste its live video URL."); return; }
+  setMessage(i, "");
+  videoIds[i] = target.channelId ? "channel:" + target.channelId : target.videoId;
+  // Remember the playlist name so a refreshed channels.m3u can replace a
+  // rotated live ID on the next load. A pasted URL matching the playlist
+  // counts too; any other pasted URL is a custom choice, name cleared.
+  const match = name ? null : playlist.find((e) => e.url === raw.trim());
+  channelNames[i] = name || (match ? match.name : null);
+  save();
+  if (apiReady) createPlayer(i);
+}
+
+// Live IDs rotate when a programme ends. When a fresh playlist arrives
+// (channels.m3u fetched on load, or a file picked in the header), point
+// every named quadrant at that channel's current URL.
+function refreshNamedQuadrants() {
+  for (let i = 0; i < 4; i++) {
+    if (!channelNames[i] && videoIds[i]) {
+      // Adopt a quadrant whose current ID is in the playlist (e.g. pasted
+      // by hand) so future refreshes keep it current too.
+      const own = playlist.find((e) => {
+        const t = entryTarget(e.url);
+        return t && (t.channelId ? "channel:" + t.channelId : t.videoId) === videoIds[i];
+      });
+      if (own) channelNames[i] = own.name;
+    }
+    if (!channelNames[i]) continue;
+    const k = playlist.findIndex((e) => e.name === channelNames[i]);
+    if (k < 0) continue;
+    const sel = document.querySelector(`#sel-${i}`);
+    if (sel) sel.value = String(k);
+    const input = document.querySelector(`#url-${i}`);
+    if (input) input.value = playlist[k].url;
+    const target = entryTarget(playlist[k].url);
+    const id = target && (target.channelId ? "channel:" + target.channelId : target.videoId);
+    if (id && id !== videoIds[i]) {
+      videoIds[i] = id;
+      setMessage(i, "");
+      if (apiReady) createPlayer(i);
+    }
+  }
+  save();
+}
+
+function fillDropdowns() {
+  document.querySelectorAll(".channel-select").forEach((sel) => {
+    const current = sel.value;
+    sel.innerHTML = '<option value="">— choose channel —</option>' +
+      playlist.map((e, k) => `<option value="${k}">${e.name}</option>`).join("");
+    sel.value = current;
+  });
+}
+
+function buildGrid() {
+  const grid = document.querySelector("#grid");
+  for (let i = 0; i < 4; i++) {
+    const quad = document.createElement("section");
+    quad.className = "quad";
+    quad.innerHTML = `
+      <div class="bar">
+        <select class="channel-select" id="sel-${i}" title="Choose from playlist"></select>
+        <input id="url-${i}" type="url" spellcheck="false"
+               placeholder="Quadrant ${i + 1}: paste YouTube live/video URL, Enter to load"
+               value="">
+        <button class="audio-btn" type="button" aria-pressed="false">🔇 Audio</button>
+      </div>
+      <div class="msg" id="msg-${i}"></div>
+      <div class="screen" id="screen-${i}">
+        <div class="empty">No channel yet.<br>Paste a YouTube URL above.</div>
+      </div>`;
+    grid.appendChild(quad);
+    quad.querySelector("input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") setChannel(i, e.target.value);
+    });
+    quad.querySelector(".channel-select").addEventListener("change", (e) => {
+      const entry = playlist[Number(e.target.value)];
+      if (entry) { quad.querySelector("input").value = entry.url; setChannel(i, entry.url, entry.name); }
+    });
+    quad.querySelector(".audio-btn").addEventListener("click", () => {
+      setAudio(audioQuad === i ? -1 : i);   // click again = back to all muted
+    });
+  }
+  document.querySelector("#mute-all").addEventListener("click", () => setAudio(-1));
+}
+
+const IS_FILE = location.protocol === "file:";
+if (IS_FILE) document.querySelector("#file-warning").style.display = "block";
+
+// Called by the YouTube IFrame API script once it loads.
+window.onYouTubeIframeAPIReady = function () {
+  if (IS_FILE) return;   // embeds would only show Error 153; banner explains the fix
+  apiReady = true;
+  for (let i = 0; i < 4; i++) if (videoIds[i]) createPlayer(i);
+};
+
+playlist = parseM3u(DEFAULT_M3U);
+load();
+if (videoIds.every((v) => !v))   // first run: preset the four news channels
+  playlist.slice(0, 4).forEach((e, i) => {
+    const t = entryTarget(e.url);
+    if (t) { videoIds[i] = t.channelId ? "channel:" + t.channelId : t.videoId; channelNames[i] = e.name; }
+  });
+buildGrid();
+fillDropdowns();
+document.querySelectorAll(".channel-select").forEach((sel, i) => {
+  const k = channelNames[i] ? playlist.findIndex((e) => e.name === channelNames[i]) : i;
+  sel.value = String(k >= 0 ? k : i);
+  if (videoIds[i] && !videoIds[i].startsWith("channel:"))
+    document.querySelector(`#url-${i}`).value = "https://www.youtube.com/watch?v=" + videoIds[i];
+});
+document.querySelector("#m3u-file").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  playlist = parseM3u(await file.text());
+  fillDropdowns();
+  refreshNamedQuadrants();
+});
+// Prefer the channels.m3u sitting next to this page (same localhost origin):
+// update_playlist.py refreshes it, and named quadrants pick up current IDs.
+if (!IS_FILE) {
+  fetch("channels.m3u", { cache: "no-store" })
+    .then((r) => (r.ok ? r.text() : Promise.reject(new Error(r.status))))
+    .then((text) => {
+      const entries = parseM3u(text);
+      if (!entries.length) return;
+      playlist = entries;
+      fillDropdowns();
+      refreshNamedQuadrants();
+    })
+    .catch(() => { /* no playlist file: built-in defaults already loaded */ });
+}
+const tag = document.createElement("script");
+tag.src = "https://www.youtube.com/iframe_api";
+document.head.appendChild(tag);
+</script>
+</body>
+</html>
